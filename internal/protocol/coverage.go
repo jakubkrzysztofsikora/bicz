@@ -146,6 +146,40 @@ var CoverageTable = []Coverage{
 		Observed:  false,
 		Note:      "no tool event is emitted on these paths",
 	},
+	{
+		Harness:   "omv",
+		Source:    "pre_tool",
+		Mechanism: "pre_tool hook authorize; a deny is reported as a notice, never a block (credits do not block)",
+		Observed:  true,
+		Note:      "field names verified against the installed omv hook runner",
+	},
+	{
+		Harness:   "omv",
+		Source:    "post_tool",
+		Mechanism: "post_tool hook settle observation; tool_status carries success or failure",
+		Observed:  true,
+		Note:      "omv folds a failed call into post_tool through tool_status",
+	},
+	{
+		Harness:   "omv",
+		Source:    "session_start",
+		Mechanism: "session_start hook projection",
+		Observed:  true,
+	},
+	{
+		Harness:   "omv",
+		Source:    "pre_agent",
+		Mechanism: "pre_agent hook projection",
+		Observed:  true,
+		Note:      "omv reads additional_context on pre_agent; it does not read it on pre_tool",
+	},
+	{
+		Harness:   "omv",
+		Source:    "unobserved tools",
+		Mechanism: "tools the omv hook path does not report, hooks switched off, MCP and subagent internals",
+		Observed:  false,
+		Note:      "the same-user agent can remove the hooks; bicz cannot see it",
+	},
 }
 
 // LookupCoverage finds the coverage row for a harness and source, ignoring case.

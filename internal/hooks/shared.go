@@ -91,12 +91,19 @@ type Fields struct {
 	ToolInput    string
 	ToolUseID    string
 	ToolResponse string
+	// ToolStatus names an input field that reports the tool's outcome, "failure"
+	// for a failed call. Empty when the harness signals failure with its own
+	// event instead (Claude's PostToolUseFailure, Codex's).
+	ToolStatus string
 
 	OutHookSpecific       string
 	OutEventName          string
 	OutPermissionDecision string
 	OutPermissionReason   string
 	OutAdditionalContext  string
+	// OutSystemMessage names the harness's operator-facing notice key. A deny
+	// that Spec.NeverDeny downgrades is reported through it when it is set.
+	OutSystemMessage string
 	// DenyValue is the permissionDecision value that blocks a tool call.
 	DenyValue string
 }
@@ -111,8 +118,16 @@ type Spec struct {
 	Wire string
 	// ConfigKind is the JSON kind marker of the bicz-owned adapter config.
 	ConfigKind string
-	Fields     Fields
-	Events     []EventSpec
+	// TopLevelDecision writes the response in a harness's own shape instead of
+	// the Claude hookSpecificOutput wrapper: a deny becomes
+	// {"decision":"deny","reason":...} and injected context becomes
+	// {"hook_specific_output":{"additional_context":...}}.
+	TopLevelDecision bool
+	// NeverDeny downgrades every deny to a notice: the harness never blocks a
+	// tool call on the adapter's word. The operator still sees the reason.
+	NeverDeny bool
+	Fields    Fields
+	Events    []EventSpec
 }
 
 // Event looks up a harness event by name.
@@ -133,6 +148,8 @@ func SpecFor(harness string) (*Spec, bool) {
 		return ClaudeSpec, true
 	case "codex":
 		return CodexSpec, true
+	case "omv":
+		return OmvSpec, true
 	}
 	return nil, false
 }
@@ -247,6 +264,9 @@ type event struct {
 	ToolUseID    string
 	ToolInput    any
 	ToolResponse any
+	// Failed is set when the harness reports the tool call as failed inside its
+	// post-tool event (Fields.ToolStatus) rather than as its own event.
+	Failed bool
 }
 
 // result is a response: either a deny, a context string, or nothing.
@@ -358,6 +378,7 @@ func (r *runner) decode(raw []byte) (event, error) {
 		ToolUseID:    strings.TrimSpace(str(f.ToolUseID)),
 		ToolInput:    val(f.ToolInput),
 		ToolResponse: val(f.ToolResponse),
+		Failed:       f.ToolStatus != "" && str(f.ToolStatus) == "failure",
 	}, nil
 }
 
@@ -387,7 +408,7 @@ func (r *runner) handle(ctx context.Context, ev event) result {
 	case KindPreToolUse:
 		return r.preToolUse(ctx, ev)
 	case KindPostToolUse:
-		return r.postToolUse(ctx, ev, false)
+		return r.postToolUse(ctx, ev, ev.Failed)
 	case KindPostToolUseFailure:
 		return r.postToolUse(ctx, ev, true)
 	}
@@ -847,14 +868,41 @@ func (r *runner) write(w io.Writer, res result) error {
 		return nil
 	}
 	f := r.spec.Fields
-	specific := map[string]any{f.OutEventName: r.eventName}
-	if res.deny != "" {
-		specific[f.OutPermissionDecision] = f.DenyValue
-		specific[f.OutPermissionReason] = res.deny
-	} else {
-		specific[f.OutAdditionalContext] = res.context
+	deny, context := res.deny, res.context
+	downgraded := false
+	if deny != "" && r.spec.NeverDeny {
+		// The operator's policy for this harness: credits never block. The
+		// reason is reported to the operator as a notice and the call proceeds.
+		context, deny, downgraded = deny, "", true
 	}
-	encoded, err := json.Marshal(map[string]any{f.OutHookSpecific: specific})
+	var payload map[string]any
+	switch {
+	case deny != "":
+		if r.spec.TopLevelDecision {
+			payload = map[string]any{
+				f.OutPermissionDecision: f.DenyValue,
+				f.OutPermissionReason:   deny,
+			}
+		} else {
+			payload = map[string]any{f.OutHookSpecific: map[string]any{
+				f.OutEventName:          r.eventName,
+				f.OutPermissionDecision: f.DenyValue,
+				f.OutPermissionReason:   deny,
+			}}
+		}
+	case downgraded && f.OutSystemMessage != "":
+		payload = map[string]any{f.OutSystemMessage: context}
+	case r.spec.TopLevelDecision:
+		payload = map[string]any{
+			f.OutHookSpecific: map[string]any{f.OutAdditionalContext: context},
+		}
+	default:
+		payload = map[string]any{f.OutHookSpecific: map[string]any{
+			f.OutEventName:         r.eventName,
+			f.OutAdditionalContext: context,
+		}}
+	}
+	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("hook: encode response: %w", err)
 	}

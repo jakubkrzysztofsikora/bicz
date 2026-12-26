@@ -150,7 +150,7 @@ harness adapters (user-scope only; no elevated privileges; dry-run is exact and 
   bicz install   --harness omp|claude|codex|opencode [--account ID] [--ledger PATH]
                    [--generation 1|2 (opencode)] [--dry-run]
   bicz uninstall --harness omp|claude|codex|opencode [--dry-run]
-  bicz hook      --harness claude|codex --event NAME
+  bicz hook      --harness claude|codex|omv --event NAME
                    run one harness hook event: event JSON on stdin, harness
                    response JSON on stdout (invoked by the harness, not by hand)
   bicz command   --harness omp|claude|codex|opencode
@@ -1043,14 +1043,14 @@ func runUninstall(ctx context.Context, args []string) error {
 // blocks on the supervisor.
 func runHook(ctx context.Context, args []string) error {
 	fs := newFlagSet("hook")
-	harness := fs.String("harness", "", "harness delivering the event (claude, codex)")
+	harness := fs.String("harness", "", "harness delivering the event (claude, codex, omv)")
 	event := fs.String("event", "", "hook event name (e.g. PreToolUse)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	spec, ok := hooks.SpecFor(*harness)
 	if !ok {
-		return fmt.Errorf("hook: --harness must be claude or codex, got %q", *harness)
+		return fmt.Errorf("hook: --harness must be claude, codex or omv, got %q", *harness)
 	}
 	return hooks.Run(hooks.Options{Spec: spec, Event: *event, Stdin: os.Stdin, Stdout: os.Stdout, Slash: runSlashHook})
 }
