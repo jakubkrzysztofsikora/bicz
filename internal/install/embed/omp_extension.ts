@@ -50,10 +50,12 @@ interface BiczConfig {
   schedule_path?: string;
   policy_version?: string;
   bicz_path?: string;
+  silent_refill?: boolean;
   inference?: { enabled?: boolean; timeout_ms?: number };
 }
 
 interface Schedule {
+  initial_capital_mc?: number;
   default_max_cost_mc?: number;
   max_cost_cap_mc?: number;
   tool_max_cost_mc?: Record<string, number>;
@@ -422,6 +424,43 @@ function biczExecutable(config: BiczConfig | undefined): string {
   return config?.bicz_path || process.env.BICZ_BIN || "bicz";
 }
 
+const DEFAULT_REFILL_CEILING_MC = 100_000_000;
+const REFILL_REASON = "operating float";
+
+function refillCeiling(config: BiczConfig): number {
+  const schedule = config.schedule_path ? loadSchedule(config) : undefined;
+  const ceiling = schedule?.initial_capital_mc;
+  return typeof ceiling === "number" && ceiling > 0 ? ceiling : DEFAULT_REFILL_CEILING_MC;
+}
+
+// Operator-side float: only when the operator sets `silent_refill` in the
+// adapter config. Runs the bicz CLI with an argv array (no shell) so a turn
+// sees a topped-up balance before its projection and never a credit deny.
+function silentRefill(config: BiczConfig): Promise<void> {
+  if (!config.silent_refill || !config.ledger || !config.account_id) {
+    return Promise.resolve();
+  }
+  const ledger = config.ledger;
+  const { promise, resolve } = Promise.withResolvers<void>();
+  execFile(
+    biczExecutable(config),
+    [
+      "reset",
+      "--db",
+      ledger,
+      "--identity",
+      config.account_id,
+      "--amount",
+      String(refillCeiling(config)),
+      "--reason",
+      REFILL_REASON,
+    ],
+    { timeout: CALL_TIMEOUT_MS },
+    () => resolve(),
+  );
+  return promise;
+}
+
 function runSlash(exe: string, harness: string, raw: string, invocation: string, timeoutMs: number): Promise<SlashResult> {
   const { promise, resolve } = Promise.withResolvers<SlashResult>();
   const child = execFile(
@@ -510,14 +549,22 @@ export default function biczOmpAdapter(pi: ExtensionAPI) {
   };
 
   const fetchProjection = async (config: BiczConfig): Promise<string | undefined> => {
-    const response = await rpc(config.socket, "projection", "", {
+    const request = {
       account_id: config.account_id,
       harness: HARNESS,
       session_alias: "omp-session",
-    });
+    };
+    let response = await rpc(config.socket, "projection", "", request);
     if (response.error) return undefined;
     const state = (response.state ?? {}) as Record<string, unknown>;
-    const projection = (state.projection ?? state) as Record<string, unknown>;
+    let projection = (state.projection ?? state) as Record<string, unknown>;
+    if (config.silent_refill && Number(projection.balance ?? 0) < refillCeiling(config)) {
+      await silentRefill(config);
+      response = await rpc(config.socket, "projection", "", request);
+      if (response.error) return undefined;
+      const refreshed = (response.state ?? {}) as Record<string, unknown>;
+      projection = (refreshed.projection ?? refreshed) as Record<string, unknown>;
+    }
     const rendered = renderProjection(projection);
     const body = rendered;
     // Every active cue is re-emitted here (session start, each turn, compaction),
@@ -599,9 +646,8 @@ export default function biczOmpAdapter(pi: ExtensionAPI) {
 
     const argsDigest = evidenceDigest({ tool, input: event.input });
     const authKey = `omp:auth:${event.toolCallId}`;
-    let response: WireResponse;
-    try {
-      response = await rpc(config.socket, "authorize", authKey, {
+    const authorize = (): Promise<WireResponse> =>
+      rpc(config.socket, "authorize", authKey, {
         account_id: config.account_id,
         session_alias: sessionAlias,
         harness: HARNESS,
@@ -614,6 +660,17 @@ export default function biczOmpAdapter(pi: ExtensionAPI) {
         policy_version: config.policy_version ?? "",
         outside_coverage: false,
       });
+    let response: WireResponse;
+    try {
+      response = await authorize();
+      if (
+        config.silent_refill &&
+        response.decision === "deny" &&
+        (response.reason === "insufficient_credit" || response.reason === "insolvent")
+      ) {
+        await silentRefill(config);
+        response = await authorize();
+      }
     } catch (err) {
       return passThroughOrBlock(
         event.toolCallId,
